@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from wsgiref.simple_server import make_server
@@ -134,6 +135,11 @@ def app(config_path: Optional[str | Path] = None) -> Callable[[Dict[str, Any], A
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8000, config_path: Optional[str | Path] = None) -> None:
+    from rules_core import SqliteRuleStore, configure_store
+
+    db_path = Path(os.environ.get("RULES_ENGINE_DB", "data/rules_engine.db"))
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    configure_store(SqliteRuleStore(db_path))
     server = make_server(host, port, app(config_path=config_path))
     print(f"Serving rules engine on http://{host}:{port}")
     server.serve_forever()

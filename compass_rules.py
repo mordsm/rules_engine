@@ -6,6 +6,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from rules_core import CatalogConflict, current_store
+
 
 Decision = Literal[
     "block",
@@ -199,6 +201,7 @@ class StructuredEvent(BaseModel):
     event_version: str = "1.0"
     source: str
     user_id: str
+    app_id: str = "compass"
     occurred_at: datetime
     subject_type: str | None = None
     subject_id: str | None = None
@@ -335,11 +338,21 @@ def _utc_iso() -> str:
 def reset_rule_catalog_for_tests() -> None:
     _RUNTIME_RULE_OVERRIDES.clear()
     _RUNTIME_RULE_VERSIONS.clear()
+    store = current_store()
+    if store is not None:
+        store.clear()
 
 
-def get_effective_rules(rule_overrides: dict[str, dict[str, Any]] | None = None) -> list[Rule]:
+def get_effective_rules(
+    rule_overrides: dict[str, dict[str, Any]] | None = None,
+    app_id: str = "compass",
+) -> list[Rule]:
+    if app_id != "compass":
+        return _rules_from_snapshots(app_id, rule_overrides)
+    store = current_store()
+    stored = store.active_snapshots("compass") if store is not None else {}
     base_rules = initial_rules()
-    merged_overrides = {**_RUNTIME_RULE_OVERRIDES, **(rule_overrides or {})}
+    merged_overrides = {**_RUNTIME_RULE_OVERRIDES, **stored, **(rule_overrides or {})}
     seen_ids: set[str] = set()
     effective: list[Rule] = []
     for rule in base_rules:
@@ -381,15 +394,11 @@ def get_rules_catalog(rule_overrides: dict[str, dict[str, Any]] | None = None) -
     return catalog
 
 
-def get_rule_version_history(rule_id: str) -> list[dict[str, Any]]:
-    base_map = {r.rule_id: r for r in get_effective_rules({})}
-    if rule_id not in base_map:
-        raise KeyError(f"Rule not found: {rule_id}")
-    history = _RUNTIME_RULE_VERSIONS.get(rule_id)
-    if not history:
-        base_dump = base_map[rule_id].model_dump(mode="json")
-        return [
-            {
+def _seed_history_entry(rule_id: str) -> dict[str, Any] | None:
+    for rule in initial_rules():
+        if rule.rule_id == rule_id:
+            base_dump = rule.model_dump(mode="json")
+            return {
                 "rule_id": rule_id,
                 "version": 1,
                 "updated_at": base_dump.get("updated_at", "2026-11-24T00:00:00Z"),
@@ -397,15 +406,55 @@ def get_rule_version_history(rule_id: str) -> list[dict[str, Any]]:
                 "change_note": "Initial catalog version",
                 "snapshot": base_dump,
             }
-        ]
-    return list(history)
+    return None
 
 
-def update_rule_in_catalog(rule_id: str, patch: dict[str, Any], actor: str = "user") -> dict[str, Any]:
+def _with_seed(rule_id: str, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if history and not any(int(item["version"]) == 1 for item in history):
+        seed = _seed_history_entry(rule_id)
+        if seed is not None:
+            return [seed, *history]
+    return history
+
+
+def get_rule_version_history(rule_id: str) -> list[dict[str, Any]]:
+    store = current_store()
+    stored = store.version_history("compass", rule_id) if store is not None else []
+    memory = list(_RUNTIME_RULE_VERSIONS.get(rule_id) or [])
+    history = stored if len(stored) >= len(memory) else memory
+    if history:
+        return _with_seed(rule_id, history)
+    base_map = {rule.rule_id: rule for rule in get_effective_rules({})}
+    if rule_id not in base_map:
+        raise KeyError(f"Rule not found: {rule_id}")
+    seed = _seed_history_entry(rule_id)
+    if seed is not None:
+        return [seed]
+    base_dump = base_map[rule_id].model_dump(mode="json")
+    return [
+        {
+            "rule_id": rule_id,
+            "version": int(base_dump.get("version", 1)),
+            "updated_at": base_dump.get("updated_at", "2026-11-24T00:00:00Z"),
+            "updated_by": "system_seed",
+            "change_note": "Initial catalog version",
+            "snapshot": base_dump,
+        }
+    ]
+
+
+def update_rule_in_catalog(
+    rule_id: str,
+    patch: dict[str, Any],
+    actor: str = "user",
+    expected_version: int | None = None,
+) -> dict[str, Any]:
     current_map = {r.rule_id: r for r in get_effective_rules()}
     if rule_id not in current_map:
         raise KeyError(f"Rule not found: {rule_id}")
     current_rule = current_map[rule_id]
+    if expected_version is not None and current_rule.version != expected_version:
+        raise CatalogConflict(f"{rule_id} is at version {current_rule.version}, not {expected_version}")
     history = get_rule_version_history(rule_id)
     next_version = max(item["version"] for item in history) + 1
     now = _utc_iso()
@@ -438,6 +487,15 @@ def update_rule_in_catalog(rule_id: str, patch: dict[str, Any], actor: str = "us
 
     validated = Rule.model_validate(updated_data)
     snapshot = validated.model_dump(mode="json")
+    store = current_store()
+    if store is not None:
+        store.save_version(
+            "compass",
+            snapshot,
+            actor=actor,
+            change_note=str(patch.get("change_note") or "Rule updated via Control Center"),
+            expected_current=current_rule.version,
+        )
     _RUNTIME_RULE_OVERRIDES[rule_id] = snapshot
     history.append(
         {
@@ -466,6 +524,15 @@ def rollback_rule_version(rule_id: str, target_version: int, actor: str = "user"
     restored_snapshot["updated_at"] = now
     validated = Rule.model_validate(restored_snapshot)
     snapshot = validated.model_dump(mode="json")
+    store = current_store()
+    if store is not None:
+        store.save_version(
+            "compass",
+            snapshot,
+            actor=actor,
+            change_note=f"Rollback to version {target_version}",
+            expected_current=max(int(item["version"]) for item in history),
+        )
     _RUNTIME_RULE_OVERRIDES[rule_id] = snapshot
     history.append(
         {
@@ -500,6 +567,38 @@ def _drops_protected_effect(rule: Rule, effects: Any) -> bool:
     return False
 
 
+def _rules_from_snapshots(app_id: str, rule_overrides: dict[str, dict[str, Any]] | None) -> list[Rule]:
+    store = current_store()
+    snapshots = store.active_snapshots(app_id) if store is not None else {}
+    merged = {**snapshots, **(rule_overrides or {})}
+    rules: list[Rule] = []
+    for snapshot in merged.values():
+        if not isinstance(snapshot, dict) or not snapshot.get("rule_id"):
+            continue
+        try:
+            rules.append(Rule.model_validate(snapshot))
+        except ValidationError:
+            continue
+    return rules
+
+
+def compare_simulation(
+    event_data: dict[str, Any],
+    rule_overrides: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Dry-run the current catalog and a candidate override set. Nothing is stored."""
+    baseline = evaluate_structured_event(event_data, dry_run=True)
+    candidate = evaluate_structured_event(event_data, dry_run=True, rule_overrides=rule_overrides)
+    return {
+        "baseline_decision": baseline.final_decision,
+        "candidate_decision": candidate.final_decision,
+        "decision_changed": baseline.final_decision != candidate.final_decision,
+        "baseline_rules": [rule.rule_id for rule in baseline.matched_rules],
+        "candidate_rules": [rule.rule_id for rule in candidate.matched_rules],
+        "measured_effect": False,
+    }
+
+
 def _rule_primary_decision(rule: Rule) -> str:
     best = "recommendation_only"
     for eff in rule.effects:
@@ -526,7 +625,12 @@ def evaluate_structured_event(
         raise RuleEvaluationError([f"VALIDATION_ERROR:{err['loc']}:{err['msg']}" for err in exc.errors()]) from exc
 
     effective_dry_run = event.metadata.dry_run if dry_run is None else dry_run
-    rules = get_effective_rules(rule_overrides)
+    store = current_store()
+    if store is not None and not effective_dry_run:
+        cached = store.get_decision(event.app_id, event.idempotency_key)
+        if cached is not None:
+            return EvaluationResult.model_validate(cached)
+    rules = get_effective_rules(rule_overrides, app_id=event.app_id)
     matched = [rule for rule in rules if rule.executable() and _rule_matches_event(rule, event)]
     matched.sort(key=lambda rule: (-rule.priority, rule.rule_id))
 
@@ -619,7 +723,7 @@ def evaluate_structured_event(
         if state.reason_codes
         else f"{state.final_decision}; no specific policy reason matched"
     )
-    return EvaluationResult(
+    result = EvaluationResult(
         evaluation_id=state.evaluation_id,
         event_id=event.event_id,
         final_decision=state.final_decision,  # type: ignore[arg-type]
@@ -638,6 +742,10 @@ def evaluate_structured_event(
         dry_run=effective_dry_run,
         explanation=explanation,
     )
+    if store is not None and not effective_dry_run:
+        stored = store.save_decision(event.app_id, event.idempotency_key, result.model_dump(mode="json"))
+        return EvaluationResult.model_validate(stored)
+    return result
 
 
 class _EvaluationState:

@@ -8,4 +8,6 @@ The repository currently has two evaluators. They stay separate until a compatib
 
 `decision_mode`, `weights`, and `thresholds` are stored and are not applied during evaluation. There is no vote input yet.
 
-SQLite persistence, skill registry, proposals, and metrics are not part of this evaluator.
+`rules_core.SqliteRuleStore` is the optional transactional catalog. Compass rules are stored there when a store is configured. Every other `app_id` has its own active rules. Proposals, imports, action approvals, idempotent structured decisions, repetition counts, and proactive cooldowns live in that database. `SkillRegistry` only reports a missing capability and a written acceptance spec.
+
+`run_server` opens `RULES_ENGINE_DB` or `data/rules_engine.db`. Importing the library does not create a database, so existing callers keep the in-memory catalog until they configure a store.

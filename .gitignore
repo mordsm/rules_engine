@@ -7,3 +7,5 @@ venv/
 .env
 decision_history.json
 review_queue.json
+data/
+*.db

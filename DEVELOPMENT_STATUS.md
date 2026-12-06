@@ -23,7 +23,7 @@ Compass לא שונה בסבב הזה. האימות הוא קריאת הקוד �
 
 `decision_mode`, `weights` ו־`thresholds` נשמרים בהגדרה ואינם משתתפים ב־`decide`. אין קלט הצבעה מוגדר, ולכן לא נוספה סמנטיקת הצבעה חדשה.
 
-שינויי קטלוג וגרסאות ב־`compass_rules.py` נשמרים בזיכרון התהליך (`_RUNTIME_RULE_OVERRIDES`, `_RUNTIME_RULE_VERSIONS`) והולכים לאיבוד בהפעלה מחדש. זו מגבלה פתוחה, לא תיקון של סבב זה.
+כשמוגדר `SqliteRuleStore`, שינויי הקטלוג של Compass נשמרים במסד ונקראים שוב אחרי ניקוי הזיכרון. בלי מסד, ברירת המחדל של הספרייה נשארת בזיכרון כדי שהבדיקות הקיימות לא ייגעו בקובץ משותף. `run_server` פותח `RULES_ENGINE_DB` או `data/rules_engine.db`.
 
 ## מה תוקן ונבדק
 
@@ -37,15 +37,27 @@ Compass לא שונה בסבב הזה. האימות הוא קריאת הקוד �
 | `stop_processing` לא מדלג על בטיחות | מומש ונבדק | אחרי עצירה עדיין רצים כללי `hard_policy` ו־`privacy_policy` | `test_stop_processing_cannot_skip_a_safety_rule` |
 | פעולה לא מותרת וחסומה יחד | מומש ונבדק | פעולה חסומה מוסרת מרשימת המותרות | אותה בדיקה |
 | אי אפשר להשבית כלל בטיחות | מומש ונבדק | `update_rule_in_catalog` דוחה השבתה או הסרת `block` / `require_approval` | `test_protected_safety_rule_cannot_be_disabled` |
+| הפרדת יישומים | מומש ונבדק | `app_id` שאינו `compass` רואה רק כללים שהופעלו עבורו | `test_app_namespace_does_not_inherit_compass_rules` |
+| אחסון וגיבוי | מומש ונבדק | SQLite שומר גרסה; שחזור קובץ מחזיר את השם הקודם | `test_catalog_edit_survives_memory_reset_and_backup` |
+| עדכון מקבילי | מומש ונבדק | `expected_version` לא עדכני מעלה `CatalogConflict` | `test_stale_version_does_not_overwrite` |
+| אישור כלל | מומש ונבדק | הצעה לא פעילה עד אישור; עריכה מוחקת את האישור | `test_proposal_is_inactive_until_approval_and_edit_requires_new_approval` |
+| ייבוא מבוקר | מומש ונבדק | ייבוא יוצר הצעה ביישום היעד ואינו מפעיל אותה | `test_import_does_not_activate_the_target_app` |
+| אישור פעולה | מומש ונבדק | אישור נצרך פעם אחת ורק עבור אותה פעולה | `test_action_approval_is_single_use_and_action_specific` |
+| Idempotency מובנה | מומש ונבדק | אותו מפתח מחזיר את אותה תוצאת הערכה | `test_structured_idempotency_returns_the_same_decision` |
+| סימולציה מול baseline | מומש ונבדק | `compare_simulation` לא שומר החלטה ומסמן שאין השפעה שנמדדה | `test_simulation_has_no_stored_decision` |
+| למידה להצעה | חלקי ונבדק | חזרה נספרת ויוצרת הצעה כפולה אחת, בלי הפעלה | `test_repeated_choice_creates_a_proposal_not_an_active_rule` |
+| פער Skill | חלקי ונבדק | רישום חלקי מחזיר מפרט קבלה ולא ביצוע | `test_missing_skill_returns_a_spec_and_does_not_claim_execution` |
+| מניעת הצפה | חלקי ונבדק | אותו מפתח בתוך חלון הצינון נדחה | `test_proactive_claim_suppresses_a_repeat_inside_the_cooldown` |
+
+אחרי סבב זה רצו 41 בדיקות ועברו. שרת ה־HTTP עדיין נופל ב־`OPENSSL_Uplink`, ולכן בדיקות הרשת לא הושלמו.
 
 ## חסר / לא נבדק
 
-- אחסון טרנזקציוני, שרידות גרסאות אחרי אתחול, ואישורי פעולה חד־פעמיים.
-- איחוד שני המנועים מאחורי מתאם תאימות.
+- איחוד שני המנועים מאחורי מתאם אחד. שניהם נשארו, והמסלול המובנה הוא זה שמכבד מרחב יישום.
 - אכיפת מצבי הצבעה, משקלים וספים. הם עדיין שדות הגדרה בלבד.
-- Idempotency למסלול האירוע המובנה. המסלול הזה אינו שומר החלטות.
-- הרצת Compass חיה, ושרת ה־HTTP המקומי כל עוד `OPENSSL_Uplink` מפיל את תהליך הבדיקה.
-- Skills, למידה, הצעות, לוח בקרה ומדדים. לא התחילו בסבב הזה.
+- מיפוי Skills קיימים בכל היישומים, לוח בקרה, ומדדי כיסוי.
+- הרצת Compass חיה.
+- שרת ה־HTTP המקומי כל עוד `OPENSSL_Uplink` מפיל את תהליך הבדיקה.
 
 ## החלטות
 

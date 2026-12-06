@@ -16,5 +16,6 @@ py-modules = [
   "compass_rules",
   "example_service_call",
   "rule_engine_agent",
+  "rules_core",
   "service",
 ]
