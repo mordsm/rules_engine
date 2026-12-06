@@ -102,6 +102,40 @@ def app(config_path: Optional[str | Path] = None) -> Callable[[Dict[str, Any], A
             start_response("200 OK", [("Content-Type", "application/json")])
             return [json.dumps(review).encode("utf-8")]
 
+        if environ.get("REQUEST_METHOD") == "GET" and environ.get("PATH_INFO") == "/health":
+            start_response("200 OK", [("Content-Type", "application/json")])
+            return [json.dumps({"status": "ok"}).encode("utf-8")]
+
+        if environ.get("REQUEST_METHOD") == "GET" and environ.get("PATH_INFO") == "/api/rules/catalog":
+            query = environ.get("QUERY_STRING", "")
+            app_id = "compass"
+            for part in query.split("&"):
+                if part.startswith("app_id="):
+                    app_id = part.split("=", 1)[1] or "compass"
+            if app_id == "compass":
+                catalog = get_rules_catalog()
+            else:
+                from compass_rules import get_effective_rules
+
+                catalog = [rule.model_dump(mode="json") for rule in get_effective_rules(app_id=app_id)]
+            start_response("200 OK", [("Content-Type", "application/json")])
+            return [json.dumps(catalog).encode("utf-8")]
+
+        if environ.get("REQUEST_METHOD") == "GET" and environ.get("PATH_INFO") == "/api/rules/metrics":
+            from rules_core import current_store
+
+            query = environ.get("QUERY_STRING", "")
+            app_id = "compass"
+            for part in query.split("&"):
+                if part.startswith("app_id="):
+                    app_id = part.split("=", 1)[1] or "compass"
+            store = current_store()
+            if store is None:
+                start_response("200 OK", [("Content-Type", "application/json")])
+                return [json.dumps({"app_id": app_id, "events": 0, "coverage": None}).encode("utf-8")]
+            start_response("200 OK", [("Content-Type", "application/json")])
+            return [json.dumps(store.metrics(app_id)).encode("utf-8")]
+
         if environ.get("REQUEST_METHOD") == "GET" and environ.get("PATH_INFO") == "/review/pending":
             manager = FamilyDecisionManager(config_path=config_path)
             pending = [item for item in manager.review_queue if item.get("status") == "pending"]

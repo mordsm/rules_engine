@@ -743,6 +743,7 @@ def evaluate_structured_event(
         explanation=explanation,
     )
     if store is not None and not effective_dry_run:
+        store.record_evaluation(event.app_id, matched=bool(state.matched_rules), used_llm=False)
         stored = store.save_decision(event.app_id, event.idempotency_key, result.model_dump(mode="json"))
         return EvaluationResult.model_validate(stored)
     return result

@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Thread
 from wsgiref.simple_server import make_server
 
-from api import evaluate_family_decision
+from api import evaluate, evaluate_family_decision
 from rule_engine_agent import FamilyDecisionManager
 from service import app
 
@@ -154,6 +154,67 @@ rules: []
             )
             self.assertEqual(with_rule["rules"][0]["id"], "new_rule")
             self.assertEqual(with_rule["weights"]["children"], 1)
+
+    def test_facade_routes_family_and_structured_requests(self):
+        family = evaluate({"context": {"category": "schedule", "value": "tired"}, "actor": "parent"}, config={"rules": [], "default_decision": "defer"})
+        self.assertEqual(family["engine"], "family")
+        self.assertEqual(family["result"]["decision"], "defer")
+
+        structured = evaluate(
+            {
+                "event": {
+                    "event_id": "evt_facade",
+                    "event_type": "practice.reminder",
+                    "source": "musicMentor",
+                    "user_id": "moshe",
+                    "app_id": "musicmentor",
+                    "occurred_at": "2026-12-06T08:00:00+00:00",
+                    "payload": {},
+                    "idempotency_key": "facade-1",
+                    "metadata": {"dry_run": True},
+                }
+            },
+            dry_run=True,
+        )
+        self.assertEqual(structured["engine"], "structured")
+        self.assertEqual(structured["result"]["final_decision"], "recommendation_only")
+
+    def test_health_catalog_and_metrics_wsgi(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            from rules_core import SqliteRuleStore, configure_store
+
+            store = SqliteRuleStore(Path(tmpdir) / "rules.db")
+            configure_store(store)
+            try:
+                handler = app(config_path=Path(tmpdir) / "family_config.yaml")
+
+                def get(path: str) -> dict:
+                    captured: dict[str, str] = {}
+
+                    def start_response(code: str, _headers: list[tuple[str, str]]) -> None:
+                        captured["code"] = code
+
+                    raw = handler(
+                        {"REQUEST_METHOD": "GET", "PATH_INFO": path, "QUERY_STRING": "app_id=compass", "CONTENT_LENGTH": "0", "wsgi.input": io.BytesIO(b"")},
+                        start_response,
+                    )
+                    self.assertTrue(captured["code"].startswith("200"))
+                    return json.loads(b"".join(raw))
+
+                self.assertEqual(get("/health")["status"], "ok")
+                catalog = get("/api/rules/catalog")
+                self.assertTrue(any(rule["rule_id"] == "finance_missing_document_ref_blocks" for rule in catalog))
+                store.record_evaluation("compass", matched=True)
+                store.record_evaluation("compass", matched=False)
+                store.record_outcome(app_id="compass", decision_id="dec", action_id="act", success="success")
+                store.record_outcome(app_id="compass", decision_id="dec2", action_id="act2", success="unknown")
+                metrics = get("/api/rules/metrics")
+                self.assertEqual(metrics["events"], 2)
+                self.assertEqual(metrics["coverage"], 0.5)
+                self.assertEqual(metrics["success_rate"], 1.0)
+                self.assertEqual(metrics["unknown_outcomes"], 1)
+            finally:
+                configure_store(None)
 
 
 if __name__ == "__main__":

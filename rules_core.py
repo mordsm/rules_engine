@@ -109,6 +109,12 @@ class SqliteRuleStore:
                     seen_count INTEGER NOT NULL,
                     PRIMARY KEY (app_id, signature, choice)
                 );
+                CREATE TABLE IF NOT EXISTS evaluation_stats (
+                    stat_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    app_id TEXT NOT NULL,
+                    matched INTEGER NOT NULL,
+                    used_llm INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS proactive_claims (
                     app_id TEXT NOT NULL,
                     dedupe_key TEXT NOT NULL,
@@ -150,6 +156,7 @@ class SqliteRuleStore:
                 "outcomes",
                 "observations",
                 "proactive_claims",
+                "evaluation_stats",
             ):
                 conn.execute(f"DELETE FROM {table}")
 
@@ -455,6 +462,44 @@ class SqliteRuleStore:
                 "UPDATE action_approvals SET consumed_at = ? WHERE approval_id = ?",
                 (current, approval_id),
             )
+
+    def record_evaluation(self, app_id: str, *, matched: bool, used_llm: bool = False) -> None:
+        with self._lock, self._session() as conn:
+            conn.execute(
+                "INSERT INTO evaluation_stats (app_id, matched, used_llm) VALUES (?, ?, ?)",
+                (app_id, 1 if matched else 0, 1 if used_llm else 0),
+            )
+
+    def metrics(self, app_id: str) -> dict[str, Any]:
+        with self._lock, self._session() as conn:
+            stats = conn.execute(
+                "SELECT matched, used_llm FROM evaluation_stats WHERE app_id = ?",
+                (app_id,),
+            ).fetchall()
+            outcomes = conn.execute(
+                "SELECT success FROM outcomes WHERE app_id = ?",
+                (app_id,),
+            ).fetchall()
+        events = len(stats)
+        matched = sum(int(row["matched"]) for row in stats)
+        llm_events = sum(int(row["used_llm"]) for row in stats)
+        known = [row["success"] for row in outcomes if row["success"] in {"success", "failure"}]
+        unknown = len(outcomes) - len(known)
+        successes = sum(1 for item in known if item == "success")
+        return {
+            "app_id": app_id,
+            "events": events,
+            "matched_events": matched,
+            "coverage": (matched / events) if events else None,
+            "coverage_definition": "matched events / valid events",
+            "known_outcomes": len(known),
+            "unknown_outcomes": unknown,
+            "unknown_outcome_rate": (unknown / len(outcomes)) if outcomes else None,
+            "success_rate": (successes / len(known)) if known else None,
+            "success_rate_definition": "successful known outcomes / known outcomes",
+            "llm_fallback_events": llm_events,
+            "llm_fallback_rate": (llm_events / events) if events else None,
+        }
 
     def record_outcome(self, *, app_id: str, decision_id: str, action_id: str, success: str) -> str:
         outcome_id = str(uuid4())

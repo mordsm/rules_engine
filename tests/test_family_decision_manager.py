@@ -95,6 +95,64 @@ class FamilyDecisionManagerTest(unittest.TestCase):
         self.assertEqual(result["decision"], "reduce")
         self.assertNotIn("llm", result)
 
+    def test_votes_use_weights_and_thresholds_without_replacing_a_matched_rule(self):
+        manager = FamilyDecisionManager(
+            config={
+                "decision_mode": "majority",
+                "weights": {"parents": 2, "children": 1},
+                "thresholds": {"approve": 2, "reject": -2},
+                "default_decision": "defer",
+                "rules": [
+                    {
+                        "id": "screen_time_limit",
+                        "condition": {"category": "schedule", "value": "tired"},
+                        "action": "reduce",
+                        "priority": 2,
+                    }
+                ],
+                "llm": {"enabled": True, "fallback_to_llm": True, "provider": "ollama"},
+            }
+        )
+        manager._ask_ollama = lambda *_args, **_kwargs: {"decision": "talk", "reason": "model"}
+        unbound = manager.decide(
+            {"category": "schedule", "value": "rested", "votes": [{"role": "parents", "choice": "approve"}]},
+            actor="parent",
+        )
+        self.assertEqual(unbound["decision"], "approve")
+        self.assertTrue(unbound["vote_applied"])
+        self.assertNotIn("llm", unbound)
+        held = manager.decide(
+            {
+                "category": "schedule",
+                "value": "rested",
+                "votes": [{"role": "parents", "choice": "approve"}, {"role": "children", "choice": "reject"}],
+            },
+            actor="parent",
+        )
+        self.assertEqual(held["decision"], "defer")
+
+        consensus = FamilyDecisionManager(
+            config={
+                "decision_mode": "consensus",
+                "weights": {"parents": 2, "children": 1},
+                "thresholds": {"approve": 2, "reject": -2},
+                "rules": [],
+            }
+        )
+        rejected = consensus.decide({"votes": [{"role": "parents", "choice": "approve"}, {"role": "children", "choice": "reject"}]})
+        self.assertEqual(rejected["decision"], "reject")
+
+        bound = manager.decide(
+            {
+                "category": "schedule",
+                "value": "tired",
+                "votes": [{"role": "parents", "choice": "reject"}, {"role": "children", "choice": "reject"}],
+            },
+            actor="parent",
+        )
+        self.assertEqual(bound["decision"], "reduce")
+        self.assertNotIn("vote_applied", bound)
+
     def test_partial_weight_update_keeps_existing_keys(self):
         manager = FamilyDecisionManager(
             config={

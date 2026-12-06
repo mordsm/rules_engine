@@ -128,20 +128,27 @@ class FamilyDecisionManager:
                 "config": self.config,
             }
         else:
+            vote_decision = self._decision_from_votes(context)
             result = {
-                "decision": self.config.get("default_decision", "defer"),
+                "decision": vote_decision if vote_decision is not None else self.config.get("default_decision", "defer"),
                 "matched_rules": [],
                 "actor": actor,
                 "context": context,
                 "config": self.config,
+                "vote_applied": vote_decision is not None,
             }
 
         if self.config.get("review_required", False):
             result["requires_review"] = True
 
         llm_config = self._llm_config()
-        # A matched rule is binding. The model may advise only when no rule matched.
-        if llm_config.get("enabled") and not matched_rules and llm_config.get("fallback_to_llm", True):
+        # A matched rule is binding. Votes are the deterministic fallback. The model advises only when neither applies.
+        if (
+            llm_config.get("enabled")
+            and not matched_rules
+            and not result.get("vote_applied")
+            and llm_config.get("fallback_to_llm", True)
+        ):
             llm_result = self._ask_ollama(context, matched_rules)
             if llm_result is not None:
                 result["llm"] = {
@@ -153,6 +160,43 @@ class FamilyDecisionManager:
                 if llm_result.get("decision"):
                     result["decision"] = llm_result["decision"]
         return result
+
+    def _decision_from_votes(self, context: Dict[str, Any]) -> Optional[str]:
+        votes = context.get("votes")
+        if not isinstance(votes, list) or not votes:
+            return None
+        weights = self.config.get("weights") if isinstance(self.config.get("weights"), dict) else {}
+        thresholds = self.config.get("thresholds") if isinstance(self.config.get("thresholds"), dict) else {}
+        scored: List[int] = []
+        for vote in votes:
+            if not isinstance(vote, dict):
+                continue
+            role = str(vote.get("role") or vote.get("group") or "")
+            choice = str(vote.get("choice") or vote.get("vote") or "").lower()
+            try:
+                weight = int(weights.get(role, 1))
+            except (TypeError, ValueError):
+                weight = 1
+            if choice in {"approve", "yes", "for"}:
+                scored.append(weight)
+            elif choice in {"reject", "no", "against"}:
+                scored.append(-weight)
+        if not scored:
+            return "defer"
+        if str(self.config.get("decision_mode", "majority")) == "consensus":
+            if all(item > 0 for item in scored):
+                return "approve"
+            if any(item < 0 for item in scored):
+                return "reject"
+            return "defer"
+        score = sum(scored)
+        approve_at = thresholds.get("approve", 2)
+        reject_at = thresholds.get("reject", -2)
+        if score >= approve_at:
+            return "approve"
+        if score <= reject_at:
+            return "reject"
+        return "defer"
 
     def _select_rule(self, matched_rules: List[Dict[str, Any]], context: Dict[str, Any]) -> Dict[str, Any]:
         if not matched_rules:

@@ -1,6 +1,10 @@
 # Rules Engine API
 
-Existing Compass calls stay the same: `evaluate_structured_event(event, dry_run=..., rule_overrides=...)` and `POST /api/rules/evaluate`. An event without `app_id` belongs to `compass` and uses the built-in Compass catalog.
+`api.evaluate` sends a structured event to `evaluate_structured_event` and any other context to `FamilyDecisionManager`. Existing Compass calls stay the same: `evaluate_structured_event(event, dry_run=..., rule_overrides=...)` and `POST /api/rules/evaluate`. An event without `app_id` belongs to `compass` and uses the built-in Compass catalog.
+
+`GET /health` reports the process. `GET /api/rules/catalog?app_id=` lists that application's active rules. `GET /api/rules/metrics?app_id=` reports coverage as matched events divided by valid events, and a success rate only over outcomes recorded as `success` or `failure`.
+
+When a family context includes `votes` and no rule matches, `decision_mode`, `weights`, and `thresholds` decide `approve`, `reject`, or `defer`. A matched rule stays the decision, and the model is not called after a vote.
 
 `POST /api/rules/simulate` is a dry run. It does not write the family review queue, decision history, or the rule database.
 
