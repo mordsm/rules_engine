@@ -97,13 +97,17 @@ class FamilyDecisionManager:
         return normalized
 
     def update_config(self, partial_config: Dict[str, Any], persist: bool = True) -> Dict[str, Any]:
-        self.config.update(partial_config)
-        if "weights" in partial_config and isinstance(partial_config["weights"], dict):
-            self.config["weights"] = {**self.config.get("weights", {}), **partial_config["weights"]}
-        if "thresholds" in partial_config and isinstance(partial_config["thresholds"], dict):
-            self.config["thresholds"] = {**self.config.get("thresholds", {}), **partial_config["thresholds"]}
-        if "llm" in partial_config and isinstance(partial_config["llm"], dict):
-            self.config["llm"] = {**self.config.get("llm", {}), **self._normalize_llm_config(partial_config["llm"])}
+        updated = dict(self.config)
+        for key, value in partial_config.items():
+            if key in {"weights", "thresholds"} and isinstance(value, dict):
+                current = updated.get(key) if isinstance(updated.get(key), dict) else {}
+                updated[key] = {**current, **value}
+            elif key == "llm" and isinstance(value, dict):
+                current = updated.get("llm") if isinstance(updated.get("llm"), dict) else {}
+                updated[key] = self._normalize_llm_config({**current, **value})
+            else:
+                updated[key] = value
+        self.config = updated
         if persist and self.config_path is not None:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             with self.config_path.open("w", encoding="utf-8") as handle:
@@ -136,7 +140,8 @@ class FamilyDecisionManager:
             result["requires_review"] = True
 
         llm_config = self._llm_config()
-        if llm_config.get("enabled") and (not matched_rules or llm_config.get("fallback_to_llm", True)):
+        # A matched rule is binding. The model may advise only when no rule matched.
+        if llm_config.get("enabled") and not matched_rules and llm_config.get("fallback_to_llm", True):
             llm_result = self._ask_ollama(context, matched_rules)
             if llm_result is not None:
                 result["llm"] = {
@@ -277,8 +282,24 @@ class FamilyDecisionManager:
         with self.review_queue_path.open("w", encoding="utf-8") as handle:
             json.dump(self.review_queue, handle, ensure_ascii=False, indent=2)
 
-    def record_decision(self, context: Dict[str, Any], actor: Optional[str] = None) -> Dict[str, Any]:
-        result = self.decide(context, actor=actor)
+    def record_decision(
+        self,
+        context: Dict[str, Any],
+        actor: Optional[str] = None,
+        result: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        idempotency_key = context.get("idempotency_key") if isinstance(context, dict) else None
+        if idempotency_key:
+            for existing in self.history:
+                if existing.get("idempotency_key") == idempotency_key:
+                    return existing
+
+        if result is None:
+            result = self.decide(context, actor=actor)
+        review_id = result.get("review_id")
+        if result.get("requires_review") and not review_id:
+            review_id = str(uuid.uuid4())
+            result["review_id"] = review_id
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "actor": actor,
@@ -286,6 +307,8 @@ class FamilyDecisionManager:
             "decision": result.get("decision"),
             "matched_rules": result.get("matched_rules", []),
             "requires_review": result.get("requires_review", False),
+            "review_id": review_id,
+            "idempotency_key": idempotency_key,
         }
         self.history.append(entry)
         if self.history_path is not None:
@@ -294,7 +317,7 @@ class FamilyDecisionManager:
                 json.dump(self.history, handle, ensure_ascii=False, indent=2)
         if result.get("requires_review"):
             self.review_queue.append({
-                "review_id": str(uuid.uuid4()),
+                "review_id": review_id,
                 "timestamp": entry["timestamp"],
                 "context": context,
                 "actor": actor,

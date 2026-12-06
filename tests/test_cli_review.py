@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,7 +21,7 @@ rules: []
                 encoding="utf-8",
             )
 
-            python = "python"
+            python = sys.executable
             cmd = [python, "-u", "cli.py", "--config", str(config_path), "--context", '{"category": "schedule", "value": "tired"}', "--actor", "parent"]
             process = Popen(cmd, cwd="c:\\workspace\\rules_engine", stdout=PIPE, stderr=PIPE, text=True)
             stdout, stderr = process.communicate(timeout=10)

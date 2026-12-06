@@ -34,11 +34,13 @@ def app(config_path: Optional[str | Path] = None) -> Callable[[Dict[str, Any], A
             event = payload.get("event")
             if event is None and isinstance(context, dict) and {"event_id", "event_type", "source", "user_id", "payload"}.issubset(context):
                 event = context
+            simulate = environ.get("PATH_INFO") == "/api/rules/simulate"
             if isinstance(event, dict):
                 try:
+                    requested_dry_run = bool(payload.get("dry_run", event.get("metadata", {}).get("dry_run", False)))
                     result_model = evaluate_structured_event(
                         event,
-                        dry_run=bool(payload.get("dry_run", event.get("metadata", {}).get("dry_run", False))),
+                        dry_run=True if simulate else requested_dry_run,
                         rule_overrides=payload.get("rule_overrides"),
                     )
                 except RuleEvaluationError as exc:
@@ -49,8 +51,11 @@ def app(config_path: Optional[str | Path] = None) -> Callable[[Dict[str, Any], A
 
             manager = FamilyDecisionManager(config_path=config_path)
             result = manager.decide(context, actor=payload.get("actor"))
-            if result.get("requires_review"):
-                manager.record_decision(context, actor=payload.get("actor"))
+            if simulate:
+                result["dry_run"] = True
+            elif result.get("requires_review"):
+                recorded = manager.record_decision(context, actor=payload.get("actor"), result=result)
+                result["review_id"] = recorded.get("review_id")
             start_response("200 OK", [("Content-Type", "application/json")])
             return [json.dumps(result).encode("utf-8")]
 
@@ -112,24 +117,13 @@ def app(config_path: Optional[str | Path] = None) -> Callable[[Dict[str, Any], A
                 return [json.dumps({"error": "invalid-json"}).encode("utf-8")]
 
             manager = FamilyDecisionManager(config_path=config_path)
-            partial_config = payload.get("partial_config", {})
+            partial_config = dict(payload.get("partial_config") or {})
             if "rules" in payload:
-                manager.config["rules"] = payload["rules"]
-                manager.config.update({k: v for k, v in partial_config.items() if k != "rules"})
-            else:
-                manager.config.update(partial_config)
+                partial_config["rules"] = payload["rules"]
             if "rules" in payload or "partial_config" in payload:
-                if "weights" in partial_config and isinstance(partial_config["weights"], dict):
-                    manager.config["weights"] = {**manager.config.get("weights", {}), **partial_config["weights"]}
-                if "thresholds" in partial_config and isinstance(partial_config["thresholds"], dict):
-                    manager.config["thresholds"] = {**manager.config.get("thresholds", {}), **partial_config["thresholds"]}
-                manager.update_config({}, persist=False)
-                if config_path is not None:
-                    config_path.parent.mkdir(parents=True, exist_ok=True)
-                    with config_path.open("w", encoding="utf-8") as handle:
-                        import yaml
-                        yaml.safe_dump(manager.config, handle, sort_keys=False)
-            updated = manager.config
+                updated = manager.update_config(partial_config, persist=True)
+            else:
+                updated = manager.config
             start_response("200 OK", [("Content-Type", "application/json")])
             return [json.dumps(updated).encode("utf-8")]
 

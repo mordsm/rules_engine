@@ -3,7 +3,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import unittest
 
-from compass_rules import RuleEvaluationError, evaluate_structured_event
+from compass_rules import (
+    RuleEvaluationError,
+    evaluate_structured_event,
+    reset_rule_catalog_for_tests,
+    update_rule_in_catalog,
+)
 
 
 def assessment_event(**payload_overrides):
@@ -214,6 +219,44 @@ class CompassRulesTests(unittest.TestCase):
         self.assertEqual(result.risk_level, "high")
         self.assertIn("SENSITIVE_EMAIL_REQUIRES_HUMAN_REVIEW", result.reason_codes)
         self.assertTrue(any(route.component == "owner_review" for route in result.routes))
+
+    def test_stop_processing_cannot_skip_a_safety_rule(self):
+        result = evaluate_structured_event(
+            finance_event(document_ref=None),
+            rule_overrides={
+                "custom_stop_early": {
+                    "rule_id": "custom_stop_early",
+                    "name": "Stop before safety",
+                    "domain": "finance",
+                    "category": "recommendation",
+                    "priority": 500,
+                    "status": "active",
+                    "enabled": True,
+                    "event_types": ["finance_document.classify"],
+                    "conditions": [],
+                    "effects": [
+                        {"effect_type": "allow"},
+                        {
+                            "effect_type": "propose_action",
+                            "parameters": {"action_type": "classify_finance_document", "title": "Classify anyway"},
+                        },
+                    ],
+                    "stop_processing": True,
+                }
+            },
+        )
+        self.assertEqual(result.final_decision, "block")
+        self.assertIn("finance_missing_document_ref_blocks", [rule.rule_id for rule in result.matched_rules])
+        self.assertFalse(any(action.action_type == "classify_finance_document" for action in result.allowed_actions))
+        self.assertTrue(any(action.action_type == "classify_finance_document" for action in result.blocked_actions))
+
+    def test_protected_safety_rule_cannot_be_disabled(self):
+        reset_rule_catalog_for_tests()
+        try:
+            with self.assertRaises(ValueError):
+                update_rule_in_catalog("finance_missing_document_ref_blocks", {"enabled": False})
+        finally:
+            reset_rule_catalog_for_tests()
 
     def test_email_without_usable_content_blocks(self):
         result = evaluate_structured_event(inbound_email_event(subject=None, body_excerpt_redacted=None))

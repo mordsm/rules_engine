@@ -1,3 +1,4 @@
+import io
 import json
 import tempfile
 import unittest
@@ -80,6 +81,79 @@ rules: []
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_simulate_does_not_record_a_review(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "family_config.yaml"
+            config_path.write_text("decision_mode: majority\nreview_required: true\nrules: []\n", encoding="utf-8")
+            handler = app(config_path=config_path)
+            body = json.dumps({"context": {"category": "schedule", "value": "tired"}, "actor": "parent"}).encode("utf-8")
+            status: dict[str, str] = {}
+
+            def start_response(code: str, _headers: list[tuple[str, str]]) -> None:
+                status["code"] = code
+
+            raw = handler(
+                {
+                    "REQUEST_METHOD": "POST",
+                    "PATH_INFO": "/api/rules/simulate",
+                    "CONTENT_LENGTH": str(len(body)),
+                    "wsgi.input": io.BytesIO(body),
+                },
+                start_response,
+            )
+            payload = json.loads(b"".join(raw))
+            self.assertTrue(status["code"].startswith("200"))
+            self.assertTrue(payload["dry_run"])
+            self.assertTrue(payload["requires_review"])
+            manager = FamilyDecisionManager(config_path=config_path)
+            self.assertEqual(manager.review_queue, [])
+            self.assertEqual(manager.history, [])
+
+    def test_wsgi_config_update_keeps_partial_weights_and_rules(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "family_config.yaml"
+            config_path.write_text(
+                "decision_mode: majority\nweights:\n  parents: 2\n  children: 1\nrules: []\n",
+                encoding="utf-8",
+            )
+            handler = app(config_path=config_path)
+
+            def post(payload: dict) -> dict:
+                body = json.dumps(payload).encode("utf-8")
+
+                def start_response(_code: str, _headers: list[tuple[str, str]]) -> None:
+                    return None
+
+                raw = handler(
+                    {
+                        "REQUEST_METHOD": "POST",
+                        "PATH_INFO": "/config",
+                        "CONTENT_LENGTH": str(len(body)),
+                        "wsgi.input": io.BytesIO(body),
+                    },
+                    start_response,
+                )
+                return json.loads(b"".join(raw))
+
+            updated = post({"partial_config": {"weights": {"parents": 4}}})
+            self.assertEqual(updated["weights"]["parents"], 4)
+            self.assertEqual(updated["weights"]["children"], 1)
+            with_rule = post(
+                {
+                    "rules": [
+                        {
+                            "id": "new_rule",
+                            "description": "new test rule",
+                            "condition": {"category": "schedule", "value": "tired"},
+                            "action": "pause",
+                            "priority": 1,
+                        }
+                    ]
+                }
+            )
+            self.assertEqual(with_rule["rules"][0]["id"], "new_rule")
+            self.assertEqual(with_rule["weights"]["children"], 1)
 
 
 if __name__ == "__main__":

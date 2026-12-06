@@ -71,6 +71,66 @@ class FamilyDecisionManagerTest(unittest.TestCase):
         self.assertEqual(result["decision"], "talk")
         self.assertTrue(result["llm"]["used"])
 
+    def test_matched_rule_is_not_replaced_by_llm(self):
+        manager = FamilyDecisionManager(
+            config={
+                "rules": [
+                    {
+                        "id": "screen_time_limit",
+                        "condition": {"category": "schedule", "value": "tired"},
+                        "action": "reduce",
+                        "priority": 2,
+                    }
+                ],
+                "llm": {"enabled": True, "fallback_to_llm": True, "provider": "ollama"},
+            }
+        )
+
+        def fake_ask(_context, _matched_rules):
+            raise AssertionError("LLM must not be called when a rule already matched")
+
+        manager._ask_ollama = fake_ask
+        result = manager.decide({"category": "schedule", "value": "tired"}, actor="parent")
+
+        self.assertEqual(result["decision"], "reduce")
+        self.assertNotIn("llm", result)
+
+    def test_partial_weight_update_keeps_existing_keys(self):
+        manager = FamilyDecisionManager(
+            config={
+                "weights": {"parents": 2, "children": 1},
+                "thresholds": {"approve": 2, "reject": -2},
+                "rules": [],
+            }
+        )
+        updated = manager.update_config({"weights": {"parents": 3}}, persist=False)
+        self.assertEqual(updated["weights"], {"parents": 3, "children": 1})
+        self.assertEqual(updated["thresholds"]["reject"], -2)
+
+    def test_record_decision_reuses_result_and_idempotency_key(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "family_config.yaml"
+            config_path.write_text("decision_mode: majority\nreview_required: true\nrules: []\n", encoding="utf-8")
+            manager = FamilyDecisionManager(config_path=config_path)
+            context = {"category": "schedule", "value": "tired", "idempotency_key": "decision-1"}
+            calls = {"count": 0}
+            original = manager.decide
+
+            def counting_decide(*args, **kwargs):
+                calls["count"] += 1
+                return original(*args, **kwargs)
+
+            manager.decide = counting_decide
+            result = manager.decide(context, actor="parent")
+            first = manager.record_decision(context, actor="parent", result=result)
+            second = manager.record_decision(context, actor="parent", result=result)
+
+            self.assertEqual(calls["count"], 1)
+            self.assertEqual(first["review_id"], second["review_id"])
+            self.assertEqual(len(manager.history), 1)
+            self.assertEqual(len(manager.review_queue), 1)
+            self.assertEqual(manager.review_queue[0]["review_id"], first["review_id"])
+
     def test_api_entrypoint_evaluates_family_decision(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = Path(tmpdir) / "family_config.yaml"

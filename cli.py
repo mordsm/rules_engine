@@ -65,7 +65,8 @@ def main() -> None:
     context = parse_context_argument(args.context or "{}")
     result = manager.decide(context, actor=args.actor)
     if result.get("requires_review"):
-        manager.record_decision(context, actor=args.actor)
+        recorded = manager.record_decision(context, actor=args.actor, result=result)
+        result["review_id"] = recorded.get("review_id")
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

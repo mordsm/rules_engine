@@ -68,6 +68,7 @@ DECISION_PRECEDENCE: dict[str, int] = {
     "require_approval": 4,
     "block": 5,
 }
+SAFETY_CATEGORIES = {"hard_policy", "privacy_policy"}
 RISK_PRECEDENCE: dict[str, int] = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 
@@ -409,6 +410,12 @@ def update_rule_in_catalog(rule_id: str, patch: dict[str, Any], actor: str = "us
     next_version = max(item["version"] for item in history) + 1
     now = _utc_iso()
 
+    if current_rule.category in SAFETY_CATEGORIES:
+        if patch.get("enabled") is False or patch.get("status") in {"disabled", "rejected", "superseded", "proposed"}:
+            raise ValueError(f"Protected rule {rule_id} cannot be weakened")
+        if "effects" in patch and _drops_protected_effect(current_rule, patch.get("effects")):
+            raise ValueError(f"Protected rule {rule_id} cannot drop a binding effect")
+
     updated_data = current_rule.model_dump(mode="json")
     allowed_fields = {
         "name",
@@ -476,6 +483,23 @@ def rollback_rule_version(rule_id: str, target_version: int, actor: str = "user"
     return snapshot
 
 
+def _drops_protected_effect(rule: Rule, effects: Any) -> bool:
+    if not isinstance(effects, list):
+        return True
+    current = {effect.effect_type for effect in rule.effects}
+    proposed: set[str] = set()
+    for item in effects:
+        if isinstance(item, dict):
+            proposed.add(str(item.get("effect_type")))
+        elif hasattr(item, "effect_type"):
+            proposed.add(str(item.effect_type))
+    if "block" in current and "block" not in proposed:
+        return True
+    if "require_approval" in current and "require_approval" not in proposed and "block" not in proposed:
+        return True
+    return False
+
+
 def _rule_primary_decision(rule: Rule) -> str:
     best = "recommendation_only"
     for eff in rule.effects:
@@ -517,7 +541,10 @@ def evaluate_structured_event(
     alternatives_considered: list[dict[str, Any]] = []
     conflicts_resolved: list[dict[str, Any]] = []
 
+    stopped = False
     for rule in matched:
+        if stopped and rule.category not in SAFETY_CATEGORIES:
+            continue
         rule_decision = _rule_primary_decision(rule)
         alternatives_considered.append(
             {
@@ -544,7 +571,18 @@ def evaluate_structured_event(
         for effect in rule.effects:
             _apply_effect(state, effect)
         if rule.stop_processing:
-            break
+            stopped = True
+
+    blocked_types = {action.action_type for action in state.blocked_actions}
+    approval_types = {action.action_type for action in state.approval_required_actions}
+    state.allowed_actions = [
+        action
+        for action in state.allowed_actions
+        if action.action_type not in blocked_types and action.action_type not in approval_types
+    ]
+    state.approval_required_actions = [
+        action for action in state.approval_required_actions if action.action_type not in blocked_types
+    ]
 
     if len(alternatives_considered) > 1:
         distinct_decisions = {item["candidate_decision"] for item in alternatives_considered}
